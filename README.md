@@ -26,4 +26,6 @@ JSON reports contain an `answer` (null in excerpts-only mode or when nothing mat
 
     python -m unittest -v
 
-The original LangChain / OpenAI examples are kept in their existing directories for reference. They are not the supported entry point and may require their original dependencies and local configuration.
+## Legacy examples
+
+The four original LangChain / OpenAI examples are historical references, not supported CLI entry points. They use older LangChain imports and a local configuration module that is not provided. Their dependencies are not pinned in this repository; installing today's LangChain packages alone does not make the original scripts compatible. Use the standard-library local CLI above for supported workflows. For a separate modernization of the examples, start with the [LangChain migration guide](https://docs.langchain.com/oss/python/migrate/langchain-v1).
