@@ -4,10 +4,12 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import dataclass
+import heapq
 import json
 from pathlib import Path
 import re
 import sys
+import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.request import (
     HTTPRedirectHandler, ProxyHandler, Request, build_opener,
@@ -17,7 +19,7 @@ TEXT_TYPES = {".txt", ".md", ".rst", ".log", ".csv"}
 MAX_FILE_BYTES = 1_000_000
 MAX_DOCUMENTS = 200
 WORD = re.compile(r"[^\W_]{2,}", re.UNICODE)
-STOP = set("can who what where when why how does the and for with this that tell me about from you are was is be been it as of on in to a an at by una uno las los por para con del como que cuál qué dónde sobre".split())
+STOP = set("can who what where when why how does the and for with this that tell me about from you are was is be been it as of on in to a an at by el la un una uno al las los por para con del como que cual cuál qué dónde sobre cuanto cuánto".split())
 
 
 @dataclass(frozen=True)
@@ -27,8 +29,16 @@ class Excerpt:
     text: str
 
 
+def normalize(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(char for char in folded if not unicodedata.combining(char))
+
+
+STOP = {normalize(word) for word in STOP}
+
+
 def terms(text: str) -> Counter[str]:
-    return Counter(word for word in WORD.findall(text.casefold()) if word not in STOP)
+    return Counter(word for word in WORD.findall(normalize(text)) if word not in STOP)
 
 
 def collect(root: Path):
@@ -65,21 +75,41 @@ def collect(root: Path):
             print(f"Skipped non-UTF-8 file: {path.relative_to(parent)}", file=sys.stderr)
             continue
         for start in range(0, len(lines), 5):
-            text = "\n".join(lines[start:start + 6]).strip()
-            if text:
-                yield Excerpt(path.relative_to(parent).as_posix(), start + 1, text[:1600])
+            window = lines[start:start + 6]
+            leading = next((i for i, line in enumerate(window) if line.strip()), None)
+            if leading is not None:
+                text = "\n".join(window[leading:]).strip()
+                yield Excerpt(
+                    path.relative_to(parent).as_posix(), start + leading + 1, text[:1600]
+                )
 
 
 def retrieve(question: str, excerpts, limit: int) -> list[Excerpt]:
     query = terms(question)
-    scored = []
-    for passage in excerpts:
-        index = terms(passage.text)
-        score = sum(min(index[word], 3) for word in query)
-        if score:
-            scored.append((score, passage))
-    scored.sort(key=lambda pair: (-pair[0], pair[1].source, pair[1].line))
-    return [passage for _, passage in scored[:limit]]
+    def matches():
+        for passage in excerpts:
+            index = terms(passage.text)
+            overlap = sum(word in index for word in query)
+            if overlap:
+                frequency = sum(min(index[word], 3) for word in query)
+                yield (-overlap, -frequency, passage.source, passage.line), passage
+
+    # Prefer coverage of more query words over repetition. Keep only the best
+    # few rows in memory, and avoid repeating a passage that starts on a boundary.
+    def unique_matches():
+        pending = None
+        for key, passage in matches():
+            if pending is not None:
+                previous = pending[1]
+                if (passage.source, passage.line) != (previous.source, previous.line):
+                    yield pending
+                elif (pending[0], -len(previous.text)) <= (key, -len(passage.text)):
+                    continue
+            pending = key, passage
+        if pending is not None:
+            yield pending
+
+    return [passage for _, passage in heapq.nsmallest(limit, unique_matches(), key=lambda row: row[0])]
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -88,6 +118,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def ask(model: str, question: str, excerpts: list[Excerpt], port: int = 11434) -> str:
+    if not 1 <= port <= 65535:
+        raise ValueError("Ollama port must be between 1 and 65535.")
     if re.search(r"(?i)(?:[-:]cloud)(?:$|:)", model):
         raise ValueError("Select a model downloaded locally, not an Ollama cloud model.")
     opener = build_opener(ProxyHandler({}), NoRedirect())
@@ -129,23 +161,49 @@ def ask(model: str, question: str, excerpts: list[Excerpt], port: int = 11434) -
         raise ValueError("Unexpected response from Ollama.") from None
 
 
-def main() -> int:
+def port_number(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError:
+        port = 0
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path, help="UTF-8 text file or folder")
     parser.add_argument("question", help="question in quotes")
     parser.add_argument("--model", help="installed local Ollama model")
     parser.add_argument("--excerpts-only", action="store_true", help="no Ollama or network required")
     parser.add_argument("--top", type=int, choices=range(1, 9), default=4)
-    args = parser.parse_args()
+    parser.add_argument("--port", type=port_number, default=11434,
+                        help="local Ollama port (default: 11434)")
+    parser.add_argument("--json", action="store_true", help="write one JSON report to stdout")
+    args = parser.parse_args(argv)
     if not args.model and not args.excerpts_only:
         parser.error("pass --model or --excerpts-only")
     try:
         excerpts = retrieve(args.question, collect(args.path), args.top)
+        answer = None
+        if excerpts and not args.excerpts_only:
+            answer = ask(args.model, args.question, excerpts, port=args.port)
+        if args.json:
+            # ASCII escaping keeps redirected output valid JSON on Windows too.
+            print(json.dumps({
+                "answer": answer,
+                "sources": [
+                    {"id": i, "file": ex.source, "line": ex.line, "text": ex.text}
+                    for i, ex in enumerate(excerpts, 1)
+                ],
+            }))
+            return 0
         if not excerpts:
             print("No matching excerpts in the selected documents.")
             return 0
-        if not args.excerpts_only:
-            print(ask(args.model, args.question, excerpts))
+        if answer is not None:
+            print(answer)
             print("\nSources supplied:")
         for i, excerpt in enumerate(excerpts, 1):
             print(f"[{i}] {excerpt.source}:{excerpt.line}")

@@ -12,9 +12,15 @@ For generated answers, start Ollama locally, download a local model and pass its
 
     python local_qa.py examples/desk.md "How wide is the walnut desk?" --model YOUR_LOCAL_MODEL
 
-Pass a file or folder containing TXT, Markdown, RST, LOG or CSV files. The CLI finds passages by keyword overlap and prints the source file and line for each one. It doesn't search PDFs or build a persistent index. If the keywords don't match, try the wording used in the documents.
+Pass a file or folder containing TXT, Markdown, RST, LOG or CSV files. The CLI ranks passages by how many distinct query words they match, ignoring accent marks for matching, and prints their true starting file and line. It doesn't search PDFs or build a persistent index. If the keywords don't match, try the wording used in the documents.
 
 The CLI contacts Ollama only on 127.0.0.1, skips proxies and redirects, and doesn't send anything to the OpenAI API. Download the model before using it offline and choose a downloaded local model. For private documents, disable Ollama's cloud features in its settings as well. Check the cited excerpts before relying on a generated answer.
+
+## Scripting
+
+    python local_qa.py examples/desk.md "How wide is the walnut desk?" --excerpts-only --json
+
+JSON reports contain an `answer` (null in excerpts-only mode or when nothing matches) and a `sources` array with one-based IDs, relative file paths, line numbers, and original text. No matches produce an empty array. Input or local server errors go to stderr with a nonzero exit code. If your local Ollama service listens on another port, pass `--port 11435` (the host is always 127.0.0.1).
 
 ## Development
 
